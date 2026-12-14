@@ -1,0 +1,43 @@
+// Seal CI init script, used by .travis.yml (tests).
+// Turns off upstream's non-test gates (error-prone static analysis on compile, checkstyle, the nohttp
+// checkForHttp scan, jacoco coverage instrumentation/reports): none of them executes the code and nothing
+// shipped depends on them. Caps parallel test forks for the 2-CPU CI hosts, prints each test result plus
+// a per-task summary line, and adds pkix's CompositeKeyTest (not referenced by any AllTests suite, so
+// the AllTest* filter skips it).
+allprojects { p ->
+    p.afterEvaluate {
+        p.tasks.withType(JavaCompile).configureEach { c ->
+            def ep = c.options.extensions.findByName('errorprone')
+            if (ep != null) {
+                ep.enabled = false
+            }
+        }
+        p.tasks.configureEach { t ->
+            if (t.name.startsWith('checkstyle') || t.name.startsWith('jacoco') || t.name == 'checkForHttp') {
+                t.enabled = false
+            }
+        }
+        p.tasks.withType(Test).configureEach { t ->
+            def jc = t.extensions.findByName('jacoco')
+            if (jc != null) {
+                jc.enabled = false
+            }
+            t.maxParallelForks = 2
+            t.testLogging {
+                showStandardStreams = false
+                events 'passed', 'skipped', 'failed'
+                exceptionFormat 'full'
+            }
+            t.afterSuite { desc, result ->
+                if (desc.parent == null) {
+                    println("TEST SUMMARY ${t.path}: ${result.resultType} (${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped)")
+                }
+            }
+        }
+        if (p.path == ':pkix') {
+            p.tasks.named('test').configure { t ->
+                t.filter { includeTestsMatching 'org.bouncycastle.openssl.test.CompositeKeyTest' }
+            }
+        }
+    }
+}

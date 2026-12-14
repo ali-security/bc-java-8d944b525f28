@@ -1,0 +1,84 @@
+name: seal-build
+
+# Pack-only: builds bcpkix-jdk15to18 with the project's own Ant script for the 1.5-1.8 range
+# (build1-5to1-8 -> ant/jdk15+.xml, source/target 1.5) on JDK 8u402, the JDK named in the public
+# jar's manifest (Originally-Created-By: 25.402-b06), and uploads the jar.
+# The test suite runs on Travis (.travis.yml).
+on:
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 8.0.402
+          cache: gradle
+
+      # The runner image exports ANT_HOME for its own preinstalled Ant (1.10.15), and the ant launcher
+      # loads its jars from $ANT_HOME, so putting 1.10.14's bin on PATH alone still runs 1.10.15.
+      - name: Install Ant 1.10.14
+        run: |
+          curl -fsSL https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.14-bin.tar.gz | tar xz -C "$RUNNER_TEMP"
+          echo "ANT_HOME=$RUNNER_TEMP/apache-ant-1.10.14" >> "$GITHUB_ENV"
+
+      - name: Build bcpkix-jdk15to18 jar
+        run: |
+          export ANT_HOME="$RUNNER_TEMP/apache-ant-1.10.14"
+          export PATH="$ANT_HOME/bin:$PATH"
+          export JDKPATH="$JAVA_HOME"
+          export ANT_OPTS=-Xmx3g
+          java -version
+          echo "ant on PATH: $(command -v ant)"
+          [ "$(command -v ant)" = "$ANT_HOME/bin/ant" ] || { echo "ant is not $ANT_HOME/bin/ant"; exit 1; }
+          antver="$(ant -version)"
+          echo "$antver"
+          case "$antver" in
+            *"Apache Ant(TM) version 1.10.14 "*) ;;
+            *) echo "expected Apache Ant 1.10.14"; exit 1 ;;
+          esac
+          sh -e build1-5to1-8
+          ls -l build/artifacts/jdk1.5/jars
+          manifest="$(unzip -p build/artifacts/jdk1.5/jars/bcpkix-jdk15to18-17801.jar META-INF/MANIFEST.MF)"
+          echo "$manifest"
+          case "$manifest" in
+            *"Ant-Version: Apache Ant 1.10.14"*) ;;
+            *) echo "jar manifest does not name Apache Ant 1.10.14"; exit 1 ;;
+          esac
+
+      # The published jar is the Ant jar post-processed by Bnd 2.2.0 (its manifest carries
+      # Tool: Bnd-2.2.0..., Bundle-SymbolicName: bcpkix, Bundle-Version, Bundle-ManifestVersion,
+      # Bundle-RequiredExecutionEnvironment, Export-Package/Import-Package), which BouncyCastle runs
+      # from a release script (bnd.sh) that is not in the repository. Wrap the Ant jar the same way
+      # so the OSGi headers are present; class entries are copied unchanged.
+      - name: Add OSGi headers with Bnd 2.2.0
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/bnd.jar" https://repo1.maven.org/maven2/biz/aQute/bnd/bnd/2.2.0/bnd-2.2.0.jar
+          cat > "$RUNNER_TEMP/bcpkix.bnd" <<'EOF'
+          Bundle-SymbolicName: bcpkix
+          Bundle-Name: bcpkix
+          Bundle-Version: 1.78.1
+          Bundle-RequiredExecutionEnvironment: J2SE-1.5
+          Export-Package: org.bouncycastle.*;version=1.78.1
+          Import-Package: *
+          EOF
+          mkdir -p seal-dist
+          java -jar "$RUNNER_TEMP/bnd.jar" wrap -p "$RUNNER_TEMP/bcpkix.bnd" -o seal-dist/bcpkix-jdk15to18-1.78.1.jar build/artifacts/jdk1.5/jars/bcpkix-jdk15to18-17801.jar
+          unzip -p seal-dist/bcpkix-jdk15to18-1.78.1.jar META-INF/MANIFEST.MF > "$RUNNER_TEMP/MANIFEST.MF"
+          head -c 3000 "$RUNNER_TEMP/MANIFEST.MF"
+          grep -q '^Ant-Version: Apache Ant 1\.10\.14' "$RUNNER_TEMP/MANIFEST.MF" || { echo "wrapped jar lost Ant-Version 1.10.14"; exit 1; }
+          for h in Bundle-SymbolicName Bundle-Version Bundle-ManifestVersion Bundle-RequiredExecutionEnvironment Export-Package Import-Package; do
+            grep -q "^$h: " "$RUNNER_TEMP/MANIFEST.MF" || { echo "missing OSGi header $h"; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bcpkix-jdk15to18-jar
+          path: seal-dist/bcpkix-jdk15to18-1.78.1.jar
+          if-no-files-found: error
